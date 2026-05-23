@@ -1,0 +1,36 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.js
+.yarn/
+
+# python virtual environment
+.venv/
+venv/
+ENV/
+env/
+
+# python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# next.js
+.next/
+out/
+
+# databases and local dynamic files
+*.db
+*.db-journal
+*.sqlite
+.env
+.env.local
+.env.*.local
+
+# IDEs and OS files
+.DS_Store
+.vscode/
+.idea/
+*.pem

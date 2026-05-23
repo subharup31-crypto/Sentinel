@@ -1,0 +1,24 @@
+{
+  "total_samples": 3333,
+  "positive_samples": 1000,
+  "negative_samples": 2333,
+  "positive_rate": 0.3000300030003,
+  "sources": {
+    "NASA_EONET": 1000,
+    "non_emergency_baseline": 2333
+  },
+  "features": [
+    "weather_risk",
+    "social_score",
+    "traffic_anomaly",
+    "time_of_day",
+    "historical_rate",
+    "signal_correlation"
+  ],
+  "sources_description": {
+    "FEMA": "Federal Emergency Management Agency \u2014 real US disaster declarations",
+    "NOAA": "National Oceanic and Atmospheric Administration \u2014 real storm events with casualties",
+    "NASA_EONET": "NASA Earth Observatory Natural Event Tracker \u2014 real natural disasters"
+  },
+  "generated_at": "2026-05-22T20:14:45.486576"
+}
