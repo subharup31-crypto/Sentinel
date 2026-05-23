@@ -7,6 +7,8 @@ import { AgentActivityFeed }   from "@/components/AgentActivityFeed";
 import { IncidentCard }        from "@/components/IncidentCard";
 import { CryptoVerifier }      from "@/components/CryptoVerifier";
 import { MCPConnectorStatus }  from "@/components/MCPConnectorStatus";
+import { MapView }             from "@/components/MapView";
+import { CommanderFeed }       from "@/components/CommanderFeed";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -18,7 +20,18 @@ interface Activity {
   status:    "thinking" | "done" | "error";
 }
 
-type Tab = "incidents" | "crypto" | "fleet";
+interface ResponderPosition {
+  id:         string;
+  name:       string;
+  type:       string;
+  lat:        number;
+  lng:        number;
+  target_lat: number;
+  target_lng: number;
+  active:     boolean;
+}
+
+type Tab = "map" | "incidents" | "crypto" | "fleet";
 
 // ── Utility ────────────────────────────────────────────────────────────────
 
@@ -41,16 +54,17 @@ function addActivity(
 
 export default function SentinelDashboard() {
   // ── State ──────────────────────────────────────────────────────────────────
-  const [signals,     setSignals]     = useState<SignalData | null>(null);
-  const [qml,         setQml]         = useState<QmlResult | null>(null);
-  const [incidents,   setIncidents]   = useState<Incident[]>([]);
-  const [responders,  setResponders]  = useState<Responder[]>([]);
-  const [activities,  setActivities]  = useState<Activity[]>([]);
-  const [activeTab,   setActiveTab]   = useState<Tab>("incidents");
-  const [creating,    setCreating]    = useState(false);
-  const [massCasualty, setMassCasualty] = useState(false);
-  const [wsStatus,    setWsStatus]    = useState<"connecting" | "live" | "fallback">("connecting");
-  const [backendOk,   setBackendOk]   = useState(false);
+  const [signals,           setSignals]           = useState<SignalData | null>(null);
+  const [qml,               setQml]               = useState<QmlResult | null>(null);
+  const [incidents,         setIncidents]         = useState<Incident[]>([]);
+  const [responders,        setResponders]        = useState<Responder[]>([]);
+  const [responderPositions,setResponderPositions] = useState<ResponderPosition[]>([]);
+  const [activities,        setActivities]        = useState<Activity[]>([]);
+  const [activeTab,         setActiveTab]         = useState<Tab>("map");
+  const [creating,          setCreating]          = useState(false);
+  const [massCasualty,      setMassCasualty]      = useState(false);
+  const [wsStatus,          setWsStatus]          = useState<"connecting" | "live" | "fallback">("connecting");
+  const [backendOk,         setBackendOk]         = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -72,7 +86,13 @@ export default function SentinelDashboard() {
 
   // ── WebSocket live signal feed ────────────────────────────────────────────
   useEffect(() => {
+    let destroyed = false;
+    // Deduplication: track message IDs we've already processed
+    // This prevents double-firing when React StrictMode creates 2 WS connections
+    const seenIds = new Set<string>();
+
     function connect() {
+      if (destroyed) return;
       const ws = new WebSocket("ws://localhost:8000/ws");
       wsRef.current = ws;
 
@@ -80,18 +100,49 @@ export default function SentinelDashboard() {
       ws.onerror = () => setWsStatus("fallback");
       ws.onclose = () => {
         setWsStatus("fallback");
-        setTimeout(connect, 10_000); // reconnect
+        if (!destroyed) setTimeout(connect, 10_000);
       };
 
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
+
+          // Deduplicate by message id — drops duplicates from double WS connections
+          const msgId = msg.id ?? `${msg.type}:${msg.timestamp}`;
+          if (seenIds.has(msgId)) return;
+          seenIds.add(msgId);
+          if (seenIds.size > 200) {
+            // Prevent unbounded growth
+            const first = seenIds.values().next().value;
+            if (first) seenIds.delete(first);
+          }
+
           if (msg.type === "signals") {
             setSignals(msg.data);
             setQml(msg.qml_prediction);
+            if (msg.responder_positions) {
+              setResponderPositions(msg.responder_positions);
+            }
           }
           if (msg.type === "new_incident") {
             setIncidents((prev) => [msg.data, ...prev].slice(0, 20));
+          }
+          if (msg.type === "agent_activity") {
+            setActivities((prev) => {
+              if (msg.status === "thinking") {
+                return [...prev, { id: msg.id || uid(), agent: msg.agent, event: msg.event, timestamp: msg.timestamp, status: msg.status }].slice(-49);
+              } else {
+                const updated = [...prev];
+                // Find and UPDATE the matching "thinking" entry instead of adding a new one
+                const lastIdx = updated.findLastIndex((a) => a.agent === msg.agent && a.status === "thinking");
+                if (lastIdx !== -1) {
+                  updated[lastIdx] = { ...updated[lastIdx], status: msg.status, event: msg.event };
+                } else {
+                  updated.push({ id: msg.id || uid(), agent: msg.agent, event: msg.event, timestamp: msg.timestamp, status: msg.status });
+                }
+                return updated.slice(-49);
+              }
+            });
           }
         } catch {}
       };
@@ -111,32 +162,12 @@ export default function SentinelDashboard() {
     }, 10_000);
 
     return () => {
+      destroyed = true;
       clearInterval(fallbackPoll);
       wsRef.current?.close();
     };
   }, []);
 
-  // ── Dispatch orchestration (runs agents after incident created) ────────────
-  const runAgentSwarm = useCallback(async (incident: Incident) => {
-    const acts: [Activity["agent"], string][] = [
-      ["Sentinel",    `Validating QML prediction for ${incident.location_name}…`],
-      ["Triage",      `Classifying severity ${incident.severity}/5 incident…`],
-      ["Dispatch",    `Confirming dispatch of ${incident.dispatch?.total_assigned ?? 0} units…`],
-      ["Coordinator", `Broadcasting inter-agency briefing for INC-${incident.id}…`],
-      ["Commander",   `SITREP updated — ${incident.status} at ${incident.location_name}`],
-    ];
-
-    for (const [agent, event] of acts) {
-      setActivities((prev) => addActivity(prev, agent, event, "thinking"));
-      await new Promise((r) => setTimeout(r, 1200 + Math.random() * 800));
-      setActivities((prev) => {
-        const updated = [...prev];
-        const last = updated.findLastIndex((a) => a.agent === agent && a.status === "thinking");
-        if (last !== -1) updated[last] = { ...updated[last], status: "done", event };
-        return updated;
-      });
-    }
-  }, []);
 
   // ── Create incident ───────────────────────────────────────────────────────
   const handleTriggerIncident = useCallback(async () => {
@@ -165,20 +196,17 @@ export default function SentinelDashboard() {
     ];
     const scenario = scenarios[incidents.length % scenarios.length];
 
-    setActivities((prev) => addActivity(prev, "Sentinel", `Emergency signal detected at ${scenario.location_name}`, "thinking"));
-
     try {
       const incident = await api.createIncident(scenario);
       setIncidents((prev) => [incident, ...prev].slice(0, 20));
       setResponders(await api.getResponders());
-      setActivities((prev) => addActivity(prev, "Sentinel", `INC-${incident.id} confirmed — dispatching swarm`, "done"));
-      await runAgentSwarm(incident);
+      // NOTE: Agent activity notifications come from the backend via WebSocket — no need to add them here
     } catch (err) {
       setActivities((prev) => addActivity(prev, "Sentinel", `Dispatch failed: ${String(err)}`, "error"));
     } finally {
       setCreating(false);
     }
-  }, [creating, incidents.length, runAgentSwarm]);
+  }, [creating, incidents.length]);
 
   // ── Mass casualty demo ────────────────────────────────────────────────────
   const handleMassCasualty = useCallback(async () => {
@@ -344,7 +372,7 @@ export default function SentinelDashboard() {
             flexShrink: 0,
           }}>
             {/* Tabs */}
-            {(["incidents", "crypto", "fleet"] as Tab[]).map((tab) => (
+            {(["map", "incidents", "crypto", "fleet"] as Tab[]).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
@@ -357,8 +385,9 @@ export default function SentinelDashboard() {
                   transition:  "all 0.2s ease", textTransform: "uppercase", letterSpacing: "0.06em",
                 }}
               >
-                {tab === "incidents" ? `Incidents (${activeIncidents})` :
-                 tab === "crypto"    ? "🔐 PQC"                      :
+                {tab === "map"       ? "🗺 Live Map"                        :
+                 tab === "incidents" ? `Incidents (${activeIncidents})`     :
+                 tab === "crypto"    ? "🔐 PQC"                             :
                                       `Fleet (${availResponders}/${responders.length})`}
               </button>
             ))}
@@ -384,7 +413,34 @@ export default function SentinelDashboard() {
           </div>
 
           {/* Tab content */}
-          <div style={{ flex: 1, overflowY: "auto", padding: 16 }}>
+          <div style={{ flex: 1, overflowY: "auto", padding: activeTab === "map" ? 0 : 16 }}>
+
+            {/* ── MAP TAB ── */}
+            {activeTab === "map" && (
+              <div style={{ height: "100%", display: "flex", flexDirection: "column" }}>
+                {/* Live tactical map */}
+                <div style={{ flex: 1, minHeight: 0 }}>
+                  <MapView
+                    incidents={incidents}
+                    responders={responders}
+                    responderPositions={responderPositions}
+                    alertLevel={alertLevel}
+                  />
+                </div>
+                {/* Commander feed below map */}
+                <div style={{
+                  height: 260, borderTop: "1px solid var(--border)",
+                  background: "var(--surface)", flexShrink: 0, overflowY: "auto",
+                }}>
+                  <CommanderFeed
+                    incidents={incidents}
+                    alertLevel={alertLevel}
+                    qmlProbability={qml?.emergency_probability ?? 0}
+                  />
+                </div>
+              </div>
+            )}
+            {/* ── INCIDENTS TAB ── */}
             {activeTab === "incidents" && (
               <>
                 {incidents.length === 0 && (

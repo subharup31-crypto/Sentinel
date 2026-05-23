@@ -11,6 +11,15 @@ interface Activity {
 
 interface Props { activities: Activity[]; }
 
+function relativeTime(iso: string): string {
+  const diff = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (diff < 5)  return "just now";
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
 const AGENT_COLORS: Record<string, string> = {
   Sentinel:    "var(--cyan)",
   Triage:      "var(--amber)",
@@ -108,7 +117,7 @@ export function AgentActivityFeed({ activities }: Props) {
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}>
                   <span style={{ fontWeight: 600, fontSize: 11, color }}>{a.agent}</span>
                   <span style={{ fontSize: 9, color: "var(--muted)" }}>
-                    {new Date(a.timestamp).toLocaleTimeString()}
+                    {relativeTime(a.timestamp)}
                   </span>
                 </div>
                 <div style={{

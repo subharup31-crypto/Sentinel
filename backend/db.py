@@ -1,214 +1,105 @@
 """
-SENTINEL — SQLite Database Handler
+SENTINEL — Database Handler (Supabase)
 Thread-safe persistent storage for responders, incidents, and audit log.
+Migrated from local SQLite to cloud-native PostgreSQL.
 """
 
-import sqlite3
-import threading
+import os
+import json
 import uuid
+import logging
 from datetime import datetime
 from typing import Optional, List, Dict
+from dotenv import load_dotenv
 
-DB_PATH = "sentinel.db"
-_lock = threading.Lock()
+# Optional: Supabase client
+try:
+    from supabase import create_client, Client
+    HAS_SUPABASE = True
+except ImportError:
+    HAS_SUPABASE = False
 
+load_dotenv()
 
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")  # Write-Ahead Logging for concurrency
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+# We try to use Supabase, but if credentials aren't set, we log a warning.
+# The user needs to manually run the supabase_schema.sql first.
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", os.getenv("SUPABASE_KEY", ""))
 
+client: Optional['Client'] = None
+if HAS_SUPABASE and SUPABASE_URL and SUPABASE_KEY:
+    try:
+        client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        logging.info("Connected to Supabase")
+    except Exception as e:
+        logging.error(f"Failed to connect to Supabase: {e}")
+else:
+    logging.warning("Supabase credentials missing or supabase-py not installed. Ensure .env has SUPABASE_URL and SUPABASE_KEY.")
 
-def init_db():
-    """Create all tables if they don't exist."""
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS responders (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    type TEXT NOT NULL CHECK(type IN ('ambulance','fire','police')),
-                    lat REAL NOT NULL,
-                    lng REAL NOT NULL,
-                    available INTEGER NOT NULL DEFAULT 1,
-                    last_updated TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS incidents (
-                    id TEXT PRIMARY KEY,
-                    lat REAL NOT NULL,
-                    lng REAL NOT NULL,
-                    severity INTEGER NOT NULL CHECK(severity BETWEEN 1 AND 5),
-                    description TEXT NOT NULL,
-                    location_name TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'ACTIVE',
-                    created_at TEXT NOT NULL,
-                    dispatch_json TEXT,
-                    qml_json TEXT,
-                    crypto_json TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS audit_log (
-                    id TEXT PRIMARY KEY,
-                    timestamp TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    agent_name TEXT NOT NULL,
-                    decision TEXT NOT NULL,
-                    reasoning TEXT,
-                    signature TEXT,
-                    public_key TEXT,
-                    incident_id TEXT,
-                    FOREIGN KEY (incident_id) REFERENCES incidents(id)
-                );
-            """)
-            conn.commit()
-
-            # Seed responders if table is empty
-            count = conn.execute("SELECT COUNT(*) FROM responders").fetchone()[0]
-            if count == 0:
-                _seed_responders(conn)
-
-        finally:
-            conn.close()
-
-
-def _seed_responders(conn: sqlite3.Connection):
-    now = datetime.utcnow().isoformat()
-    fleet = [
-        ("amb-1", "Ambulance Alpha",   "ambulance", 12.9279, 77.6271, 1),
-        ("amb-2", "Ambulance Bravo",   "ambulance", 12.9698, 77.7499, 1),
-        ("amb-3", "Ambulance Charlie", "ambulance", 12.8399, 77.6770, 1),
-        ("fire-1","Fire Unit Delta",   "fire",      13.0352, 77.5970, 1),
-        ("fire-2","Fire Unit Echo",    "fire",      12.9591, 77.6974, 1),
-        ("pol-1", "Police Foxtrot",    "police",    12.9716, 77.5946, 1),
-        ("pol-2", "Police Golf",       "police",    12.9279, 77.6271, 1),
-        ("pol-3", "Police Hotel",      "police",    12.9698, 77.7499, 0),
-    ]
-    conn.executemany(
-        "INSERT INTO responders VALUES (?,?,?,?,?,?,?)",
-        [(r[0], r[1], r[2], r[3], r[4], r[5], now) for r in fleet]
-    )
-    conn.commit()
-
+def _get_client():
+    if not client:
+        raise RuntimeError("Supabase client is not initialized.")
+    return client
 
 # ─── Responders ──────────────────────────────────────────────────────────────
 
 def get_all_responders() -> List[Dict]:
-    with _lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute("SELECT * FROM responders").fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
+    c = _get_client()
+    resp = c.table("responders").select("*").execute()
+    return resp.data
 
 def get_available_responders(unit_type: Optional[str] = None) -> List[Dict]:
-    with _lock:
-        conn = get_connection()
-        try:
-            if unit_type:
-                rows = conn.execute(
-                    "SELECT * FROM responders WHERE available=1 AND type=?", (unit_type,)
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM responders WHERE available=1"
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
+    c = _get_client()
+    q = c.table("responders").select("*").eq("available", True)
+    if unit_type:
+        q = q.eq("type", unit_type)
+    resp = q.execute()
+    return resp.data
 
 def set_responder_availability(responder_id: str, available: bool):
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                "UPDATE responders SET available=?, last_updated=? WHERE id=?",
-                (1 if available else 0, datetime.utcnow().isoformat(), responder_id)
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
+    c = _get_client()
+    now = datetime.utcnow().isoformat()
+    c.table("responders").update({"available": available, "last_updated": now}).eq("id", responder_id).execute()
 
 def upsert_responder(data: Dict):
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.execute("""
-                INSERT INTO responders (id, name, type, lat, lng, available, last_updated)
-                VALUES (:id, :name, :type, :lat, :lng, :available, :last_updated)
-                ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name, lat=excluded.lat, lng=excluded.lng,
-                    available=excluded.available, last_updated=excluded.last_updated
-            """, {**data, "last_updated": datetime.utcnow().isoformat()})
-            conn.commit()
-        finally:
-            conn.close()
-
+    c = _get_client()
+    data["last_updated"] = datetime.utcnow().isoformat()
+    c.table("responders").upsert(data, on_conflict="id").execute()
 
 # ─── Incidents ────────────────────────────────────────────────────────────────
 
 def save_incident(incident: Dict):
-    import json
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.execute("""
-                INSERT INTO incidents
-                    (id, lat, lng, severity, description, location_name, status,
-                     created_at, dispatch_json, qml_json, crypto_json)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """, (
-                incident["id"], incident["lat"], incident["lng"],
-                incident["severity"], incident["description"],
-                incident["location_name"], incident.get("status", "ACTIVE"),
-                incident.get("created_at", datetime.utcnow().isoformat()),
-                json.dumps(incident.get("dispatch")),
-                json.dumps(incident.get("qml")),
-                json.dumps(incident.get("crypto")),
-            ))
-            conn.commit()
-        finally:
-            conn.close()
-
+    c = _get_client()
+    data = {
+        "id": incident["id"],
+        "lat": incident["lat"],
+        "lng": incident["lng"],
+        "severity": incident["severity"],
+        "description": incident["description"],
+        "location_name": incident["location_name"],
+        "status": incident.get("status", "ACTIVE"),
+        "created_at": incident.get("created_at", datetime.utcnow().isoformat()),
+        "dispatch_json": incident.get("dispatch"),
+        "qml_json": incident.get("qml"),
+        "crypto_json": incident.get("crypto"),
+    }
+    c.table("incidents").insert(data).execute()
 
 def get_all_incidents() -> List[Dict]:
-    import json
-    with _lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM incidents ORDER BY created_at DESC"
-            ).fetchall()
-            result = []
-            for r in rows:
-                d = dict(r)
-                d["dispatch"] = json.loads(d.pop("dispatch_json") or "null")
-                d["qml"]      = json.loads(d.pop("qml_json") or "null")
-                d["crypto"]   = json.loads(d.pop("crypto_json") or "null")
-                result.append(d)
-            return result
-        finally:
-            conn.close()
-
+    c = _get_client()
+    resp = c.table("incidents").select("*").order("created_at", desc=True).execute()
+    result = []
+    for d in resp.data:
+        # Re-map JSON fields back to expected dict shape
+        d["dispatch"] = d.pop("dispatch_json", None)
+        d["qml"] = d.pop("qml_json", None)
+        d["crypto"] = d.pop("crypto_json", None)
+        result.append(d)
+    return result
 
 def update_incident_status(incident_id: str, status: str):
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                "UPDATE incidents SET status=? WHERE id=?", (status, incident_id)
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
+    c = _get_client()
+    c.table("incidents").update({"status": status}).eq("id", incident_id).execute()
 
 # ─── Audit Log ───────────────────────────────────────────────────────────────
 
@@ -221,43 +112,57 @@ def log_audit(
     public_key: str = "",
     incident_id: Optional[str] = None,
 ):
-    with _lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """INSERT INTO audit_log
-                   (id, timestamp, event_type, agent_name, decision,
-                    reasoning, signature, public_key, incident_id)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    str(uuid.uuid4()),
-                    datetime.utcnow().isoformat(),
-                    event_type, agent_name, decision,
-                    reasoning, signature, public_key, incident_id,
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    import hashlib
+    c = _get_client()
+    record_id = str(uuid.uuid4())
+    ts = datetime.utcnow().isoformat()
 
+    # Canonical payload for tamper detection (matches pqc/audit.py format)
+    payload = json.dumps({
+        "id": record_id,
+        "timestamp": ts,
+        "agent": agent_name,
+        "event_type": event_type,
+        "decision": decision,
+        "incident_id": incident_id,
+    }, sort_keys=True)
+    digest = hashlib.sha3_256(payload.encode()).hexdigest()
+
+    data = {
+        "id": record_id,
+        "timestamp": ts,
+        "event_type": event_type,
+        "agent_name": agent_name,
+        "decision": decision,
+        "reasoning": reasoning,
+        "signature": signature,
+        "public_key": public_key,
+        "digest": digest,
+        "incident_id": incident_id,
+    }
+    c.table("audit_log").insert(data).execute()
 
 def get_audit_log(incident_id: Optional[str] = None) -> List[Dict]:
-    with _lock:
-        conn = get_connection()
-        try:
-            if incident_id:
-                rows = conn.execute(
-                    "SELECT * FROM audit_log WHERE incident_id=? ORDER BY timestamp DESC",
-                    (incident_id,)
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 100"
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+    c = _get_client()
+    q = c.table("audit_log").select("*")
+    if incident_id:
+        q = q.eq("incident_id", incident_id)
+    resp = q.order("timestamp", desc=True).limit(100).execute()
+    return resp.data
 
+# ─── Agent Semantic Memory ───────────────────────────────────────────────────
 
-# Initialize tables on module import
-init_db()
+def store_incident_embedding(incident_id: str, embedding: List[float]):
+    """Update the incident with its semantic embedding vector."""
+    c = _get_client()
+    c.table("incidents").update({"context_embedding": embedding}).eq("id", incident_id).execute()
+
+def search_similar_incidents(query_embedding: List[float], threshold: float = 0.5, count: int = 5) -> List[Dict]:
+    """Search for past incidents using the custom match_incidents RPC function."""
+    c = _get_client()
+    resp = c.rpc("match_incidents", {
+        "query_embedding": query_embedding,
+        "match_threshold": threshold,
+        "match_count": count
+    }).execute()
+    return resp.data

@@ -1,5 +1,5 @@
 """
-SENTINEL — FastAPI Backend v2.0
+SENTINEL — FastAPI Backend v2.1
 Autonomous Emergency Intelligence Platform
 
 Architecture:
@@ -7,15 +7,16 @@ Architecture:
   - Tiered dispatch: Greedy Haversine (primary) + QUBO SA (validation)
   - PQC: Dilithium3 signatures + Kyber768 KEM (with graceful fallback)
   - SQLite persistence: responders, incidents, audit log
-  - WebSocket: live signal streaming with QML predictions
+  - WebSocket: live signal + QML predictions + responder positions
   - Async PQC signing: never blocks the event loop
+  - Responder simulation: units animate toward active incidents on map
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict
-import asyncio, json, uuid, os
+import asyncio, json, uuid, os, math
 from datetime import datetime
 
 # ── Internal modules ──────────────────────────────────────────────────────────
@@ -25,6 +26,13 @@ from pqc.audit import audit
 from optimization.dispatch import optimize_dispatch, Responder, Incident
 from signals.monitor import aggregate_signals
 from qml.predict import run_prediction
+from agents.orchestrator import run_master_agent
+
+
+# ── Responder position simulation ─────────────────────────────────────────────
+# Tracks live (simulated) positions of responders moving toward incidents
+_responder_positions: Dict[str, Dict] = {}  # id → {lat, lng, target_lat, target_lng, speed}
+_MOVE_STEP = 0.0004  # ~44m per tick at 5s interval = ~32 km/h
 
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -89,11 +97,15 @@ async def websocket_endpoint(websocket: WebSocket):
             }
             qml_result = run_prediction(signal_features)
 
+            # Advance responder positions toward their targets
+            _tick_responder_positions()
+
             await websocket.send_json({
-                "type":           "signals",
-                "data":           signals,
-                "qml_prediction": qml_result,
-                "timestamp":      datetime.utcnow().isoformat(),
+                "type":               "signals",
+                "data":               signals,
+                "qml_prediction":     qml_result,
+                "responder_positions": list(_responder_positions.values()),
+                "timestamp":          datetime.utcnow().isoformat(),
             })
             await asyncio.sleep(5)
 
@@ -102,6 +114,43 @@ async def websocket_endpoint(websocket: WebSocket):
             _active_ws.remove(websocket)
         except ValueError:
             pass
+
+
+def _tick_responder_positions():
+    """Move each tracked responder one step toward their target incident."""
+    done = []
+    for rid, pos in _responder_positions.items():
+        if not pos.get("active"):
+            continue
+        dlat = pos["target_lat"] - pos["lat"]
+        dlng = pos["target_lng"] - pos["lng"]
+        dist = math.sqrt(dlat**2 + dlng**2)
+        if dist < _MOVE_STEP * 0.5:
+            # Arrived
+            pos["lat"] = pos["target_lat"]
+            pos["lng"] = pos["target_lng"]
+            pos["active"] = False
+            done.append(rid)
+        else:
+            step = _MOVE_STEP / dist
+            pos["lat"] = round(pos["lat"] + dlat * step, 6)
+            pos["lng"] = round(pos["lng"] + dlng * step, 6)
+
+
+def _dispatch_responder_to_incident(unit_id: str, unit_name: str, unit_type: str,
+                                    from_lat: float, from_lng: float,
+                                    to_lat: float, to_lng: float):
+    """Register a responder for animated movement on the map."""
+    _responder_positions[unit_id] = {
+        "id":         unit_id,
+        "name":       unit_name,
+        "type":       unit_type,
+        "lat":        from_lat,
+        "lng":        from_lng,
+        "target_lat": to_lat,
+        "target_lng": to_lng,
+        "active":     True,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -131,8 +180,26 @@ class ResponderCreate(BaseModel):
 # Incidents
 # ─────────────────────────────────────────────────────────────────────────────
 
+async def _run_llm_agents(incident_data: dict, qml_probability: float):
+    """Run the OpenRouter LLM Agents in the background via the Master Orchestrator."""
+    loop = asyncio.get_running_loop()
+    
+    def on_event(agent: str, event: str, status: str):
+        msg = {
+            "id": str(uuid.uuid4()),
+            "type": "agent_activity",
+            "agent": agent,
+            "event": event,
+            "status": status,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        asyncio.run_coroutine_threadsafe(_broadcast(msg), loop)
+
+    await asyncio.to_thread(run_master_agent, incident_data, qml_probability, on_event)
+
+
 @app.post("/incidents")
-async def create_incident(data: IncidentCreate):
+async def create_incident(data: IncidentCreate, background_tasks: BackgroundTasks):
     incident_id = str(uuid.uuid4())[:8].upper()
 
     # ── Step 1: Deterministic dispatch (sub-millisecond) ─────────────────────
@@ -150,9 +217,18 @@ async def create_incident(data: IncidentCreate):
     )
     dispatch_result = optimize_dispatch(responders, incident_obj, run_qubo=True)
 
-    # Mark dispatched units as unavailable
+    # Mark dispatched units as unavailable + register for map animation
     for unit in dispatch_result.get("assigned", []):
         db.set_responder_availability(unit["unit_id"], False)
+        # Find responder's current lat/lng for animation
+        r_match = next((r for r in responders if r.id == unit["unit_id"]), None)
+        if r_match:
+            _dispatch_responder_to_incident(
+                unit["unit_id"], unit.get("unit_name", unit["unit_id"]),
+                unit.get("unit_type", "unknown"),
+                r_match.lat, r_match.lng,
+                data.lat, data.lng,
+            )
 
     # ── Step 2: QML prediction for this incident ──────────────────────────────
     qml_result = run_prediction({
@@ -205,10 +281,14 @@ async def create_incident(data: IncidentCreate):
     }
     db.save_incident(incident_record)
 
-    # ── Step 6: Broadcast to all WebSocket clients ────────────────────────────
+    # ── Step 6: Trigger LLM Agents ────────────────────────────────────────────
+    background_tasks.add_task(_run_llm_agents, incident_record, qml_result.get("emergency_probability", 0.0))
+
+    # ── Step 7: Broadcast to all WebSocket clients ────────────────────────────
     await _broadcast({"type": "new_incident", "data": incident_record})
 
     return incident_record
+
 
 
 @app.get("/incidents")
@@ -407,7 +487,7 @@ async def check_integrity():
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.post("/demo/mass-casualty")
-async def trigger_mass_casualty():
+async def trigger_mass_casualty(background_tasks: BackgroundTasks):
     """Trigger 3 simultaneous incidents for demo purposes."""
     scenarios = [
         {
@@ -431,7 +511,7 @@ async def trigger_mass_casualty():
     ]
     results = []
     for scenario in scenarios:
-        result = await create_incident(IncidentCreate(**scenario))
+        result = await create_incident(IncidentCreate(**scenario), background_tasks)
         results.append(result)
         await asyncio.sleep(0.8)
 

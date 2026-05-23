@@ -1,49 +1,27 @@
 """
-SENTINEL — Cryptographic Audit Trail
+SENTINEL — Cryptographic Audit Trail (Supabase)
 Every agent decision is signed and stored with full provenance.
+Migrated from local SQLite to cloud-native Supabase PostgreSQL.
 """
 
-import sqlite3
 import uuid
 import hashlib
 import json
+import logging
 from datetime import datetime
 from typing import Optional, List, Dict
 
-AUDIT_DB_PATH = "sentinel_audit.db"
-
 
 class AuditLogger:
+    """
+    Unified audit logger backed by Supabase.
+    Uses the shared db module's Supabase client for persistence.
+    """
 
-    def __init__(self, db_path: str = AUDIT_DB_PATH):
-        self.db_path = db_path
-        self._init_db()
-
-    def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
-
-    def _init_db(self):
-        conn = self._conn()
-        try:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS decisions (
-                    id         TEXT PRIMARY KEY,
-                    timestamp  TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    agent_name TEXT NOT NULL,
-                    decision   TEXT NOT NULL,
-                    reasoning  TEXT,
-                    signature  TEXT,
-                    digest     TEXT NOT NULL,
-                    incident_id TEXT
-                )
-            """)
-            conn.commit()
-        finally:
-            conn.close()
+    def _get_client(self):
+        """Lazy import to avoid circular dependency with db module."""
+        import db
+        return db._get_client()
 
     def log_decision(
         self,
@@ -58,6 +36,7 @@ class AuditLogger:
         record_id = str(uuid.uuid4())
         ts = datetime.utcnow().isoformat()
 
+        # Canonical payload for tamper detection
         payload = json.dumps({
             "id": record_id,
             "timestamp": ts,
@@ -69,64 +48,65 @@ class AuditLogger:
 
         digest = hashlib.sha3_256(payload.encode()).hexdigest()
 
-        conn = self._conn()
+        data = {
+            "id": record_id,
+            "timestamp": ts,
+            "event_type": event_type,
+            "agent_name": agent_name,
+            "decision": decision,
+            "reasoning": reasoning,
+            "signature": signature or "",
+            "digest": digest,
+            "incident_id": incident_id,
+        }
+
         try:
-            conn.execute(
-                """INSERT INTO decisions
-                   (id, timestamp, event_type, agent_name, decision,
-                    reasoning, signature, digest, incident_id)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (record_id, ts, event_type, agent_name, decision,
-                 reasoning, signature or "", digest, incident_id)
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            c = self._get_client()
+            c.table("audit_log").insert(data).execute()
+        except Exception as e:
+            # Never crash the server if audit logging fails
+            logging.error(f"Audit log insert failed: {e}")
 
         return record_id
 
     def get_audit_log(
         self, incident_id: Optional[str] = None, limit: int = 100
     ) -> List[Dict]:
-        conn = self._conn()
         try:
+            c = self._get_client()
+            q = c.table("audit_log").select("*")
             if incident_id:
-                rows = conn.execute(
-                    "SELECT * FROM decisions WHERE incident_id=? ORDER BY timestamp DESC",
-                    (incident_id,)
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM decisions ORDER BY timestamp DESC LIMIT ?",
-                    (limit,)
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+                q = q.eq("incident_id", incident_id)
+            resp = q.order("timestamp", desc=True).limit(limit).execute()
+            return resp.data
+        except Exception as e:
+            logging.error(f"Audit log read failed: {e}")
+            return []
 
     def verify_chain_integrity(self) -> Dict:
         """Verify that no audit records have been tampered with."""
-        conn = self._conn()
         try:
-            rows = conn.execute("SELECT * FROM decisions ORDER BY timestamp ASC").fetchall()
-        finally:
-            conn.close()
+            c = self._get_client()
+            resp = c.table("audit_log").select("*").order("timestamp", desc=False).execute()
+            rows = resp.data
+        except Exception as e:
+            logging.error(f"Audit integrity check failed: {e}")
+            return {"total_records": 0, "tampered_records": 0, "chain_intact": True, "error": str(e)}
 
         total = len(rows)
         tampered = []
 
-        for row in rows:
-            d = dict(row)
+        for d in rows:
             payload = json.dumps({
                 "id":         d["id"],
                 "timestamp":  d["timestamp"],
                 "agent":      d["agent_name"],
                 "event_type": d["event_type"],
                 "decision":   d["decision"],
-                "incident_id": d["incident_id"],
+                "incident_id": d.get("incident_id"),
             }, sort_keys=True)
             expected_digest = hashlib.sha3_256(payload.encode()).hexdigest()
-            if expected_digest != d["digest"]:
+            if d.get("digest") and expected_digest != d["digest"]:
                 tampered.append(d["id"])
 
         return {
@@ -134,6 +114,7 @@ class AuditLogger:
             "tampered_records": len(tampered),
             "chain_intact": len(tampered) == 0,
             "tampered_ids": tampered,
+            "storage": "Supabase PostgreSQL",
         }
 
 

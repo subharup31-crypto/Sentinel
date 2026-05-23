@@ -9,16 +9,15 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^3.0.65",
-    "@mastra/core": "^1.36.0",
+    "@types/leaflet": "^1.9.21",
     "date-fns": "^4.2.1",
     "framer-motion": "^12.40.0",
+    "leaflet": "^1.9.4",
     "lucide-react": "^1.16.0",
-    "mapbox-gl": "^3.24.0",
     "next": "14.2.35",
     "react": "^18",
     "react-dom": "^18",
-    "react-map-gl": "^8.1.1",
+    "react-leaflet": "^4.2.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {

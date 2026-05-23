@@ -313,3 +313,40 @@ body {
     grid-template-columns: 200px 1fr 220px;
   }
 }
+
+/* ── Pulse border (alert level flash) ─────────────────────────────────── */
+@keyframes pulse-border {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.35; }
+}
+
+/* ── Canvas map ────────────────────────────────────────────────────────── */
+.map-canvas-wrapper {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+  background: #020812;
+}
+
+/* ── Commander feed typewriter ─────────────────────────────────────────── */
+@keyframes fadeInUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in-up { animation: fadeInUp 0.4s ease both; }
+
+/* ── Benchmark panel ───────────────────────────────────────────────────── */
+@keyframes benchReveal {
+  from { opacity: 0; max-height: 0; }
+  to   { opacity: 1; max-height: 300px; }
+}
+
+/* ── Leaflet map fill fix ───────────────────────────────────────────────── */
+/* Leaflet requires an explicit height on its container */
+.leaflet-container {
+  width: 100% !important;
+  height: 100% !important;
+  background: #020812 !important;
+  font-family: var(--font-ui) !important;
+}
